@@ -942,8 +942,19 @@ async function writeAgentDefinition(geminiDir: string): Promise<void> {
 	await Bun.write(file, agentDefinition);
 }
 
-function systemMeta(system: string): Record<string, unknown> {
-	return { antigravity: { systemPrompt: { append: system } } };
+const HASHLINE_UNSEEN_RULE =
+	"- Touch displayed changed lines only; `…`, `..`, collapsed `N-M:` and out-of-window lines UNSEEN. Re-read first. Tight ranges: split nonadjacent changes; NEVER include keepers or start/end mid-expression/block. Pure addition uses gap PUT.";
+const HASHLINE_UNSEEN_RULE_SAFE =
+	"- Only modify lines that were shown; elided (`…`, `..`, `N-M:`) and out-of-window lines are unseen and must be read first. Keep ranges tight, split nonadjacent changes, avoid unchanged lines or mid-block cuts, and use gap PUT for pure additions.";
+
+export function systemMeta(system: string): Record<string, unknown> {
+	// ACP already supplies the agent identity. Appending the bundled omp identity
+	// preamble or the verbatim hashline unseen-lines rule can trigger HTTP 429
+	// RESOURCE_EXHAUSTED from Antigravity even on a one-word turn.
+	const append = system
+		.replace(/^You are omp's trusted coding assistant\.(?:\r?\n\r?\n|$)/, "")
+		.replaceAll(HASHLINE_UNSEEN_RULE, HASHLINE_UNSEEN_RULE_SAFE);
+	return { antigravity: { systemPrompt: { append } } };
 }
 
 function thoughtLevel(options: SessionConfigOption[] | null | undefined): string | undefined {
