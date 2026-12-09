@@ -16,7 +16,6 @@
 
 import { Tokenizer } from "@oh-my-pi/pi-agent-core";
 import type { Context, ImageContent, Message, Model, TextContent, UserMessage } from "@oh-my-pi/pi-ai";
-import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import {
 	HL_FILE_HASH_LENGTH,
 	HL_FILE_HASH_SEP,
@@ -621,7 +620,7 @@ export async function estimateInlineSavings(input: {
 	messages: readonly InlineMessageView[];
 }): Promise<SnapcompactSavingsEstimate> {
 	const { options, model } = input;
-	if (!model || !sendsImageInputOnWire(model)) {
+	if (!model || !snapcompact.canUseSnapcompact(model)) {
 		return { visionCapable: false, savedTokens: 0 };
 	}
 
@@ -757,7 +756,7 @@ export class SnapcompactInlineTransformer {
 		if (!options.renderToolResults && options.renderSystemPrompt === "none") return context;
 		// Vision gate: images on a text-only model, or on a wire that strips
 		// them, never reach the model — rendering would lose the content.
-		if (!sendsImageInputOnWire(model)) return context;
+		if (!snapcompact.canUseSnapcompact(model)) return context;
 
 		const shape = snapcompact.resolveShape(model, options.shape);
 		const shapeKey = JSON.stringify(shape);

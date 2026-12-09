@@ -8,6 +8,7 @@ import {
 	type Archive,
 	type ArchiveView,
 	archiveSourceText,
+	canUseSnapcompact,
 	type CompactionPreparation,
 	type CompactionResult,
 	compact,
@@ -1003,6 +1004,18 @@ describe("frame data budget", () => {
 		// Opus's 1932px frames: 17 under the default, 352 under Anthropic's share.
 		expect(maxFramesForDataBudget(resolveShape(opus), budget)).toBe(17);
 		expect(maxFramesForDataBudget(resolveShape(opus), frameDataBytesBudget(opus))).toBe(352);
+	});
+
+	it("disables snapcompact frames and zeroes frame byte budget on antigravity-acp", () => {
+		const agy = buildModel({
+			...toModelSpec(getBundledModel("google", "gemini-3.5-flash")),
+			api: "antigravity-acp",
+			provider: "antigravity-cli",
+		});
+		expect(canUseSnapcompact(agy)).toBe(false);
+		expect(frameDataBytesBudget(agy)).toBe(0);
+		expect(canUseSnapcompact(opus)).toBe(true);
+		expect(canUseSnapcompact(undefined)).toBe(false);
 	});
 
 	it.each([

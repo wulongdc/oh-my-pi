@@ -56,6 +56,7 @@
 import { type } from "@oh-my-pi/omptype";
 import type { Api, ImageContent, Message, Model, TextContent } from "@oh-my-pi/pi-ai";
 import { reachesBudgetedHost } from "@oh-my-pi/pi-ai/providers/anthropic-state";
+import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import {
 	type ImageSize,
@@ -535,12 +536,29 @@ export const FRAME_DATA_BYTES_ESTIMATE = 170_000;
  *  ~11 MB JSON payload on every turn. */
 export const DEFAULT_FRAME_DATA_BYTES_BUDGET = 3_000_000;
 
+/**
+ * Whether `model`'s transport can safely carry snapcompact PNG frames.
+ *
+ * `antigravity-acp` (`agy`) re-encodes attached PNGs into lossy JPEGs when
+ * persisting a turn, which degrades crisp monochrome bitmap text and inflates
+ * 5 monochrome text PNGs (~900 KB) into ~5.8 MB of JPEG in `step_payload`,
+ * stalling upstream `streamGenerateContent` past agy's 5m idle timeout.
+ * Regular user images still travel on the wire (`sendsImageInputOnWire` stays
+ * true); only snapcompact's synthetic bitmap-text frames are excluded.
+ */
+export function canUseSnapcompact(model: Model<Api> | null | undefined): boolean {
+	if (!model) return false;
+	if (model.api === "antigravity-acp") return false;
+	return sendsImageInputOnWire(model);
+}
+
 /** Base64 image bytes the archive frames riding every request to `model` may
  *  carry: half the deployment's inline-image byte budget, else
  *  {@link DEFAULT_FRAME_DATA_BYTES_BUDGET}. Frames are the oldest images in the
  *  request, so the send-time byte clamp evicts them first; the other half stays
  *  free for live screenshots. */
 export function frameDataBytesBudget(model: Model | undefined): number {
+	if (model?.api === "antigravity-acp") return 0;
 	const inlineBudget = model ? resolveInlineImageByteBudget(model, reachesBudgetedHost(model)) : undefined;
 	return inlineBudget === undefined ? DEFAULT_FRAME_DATA_BYTES_BUDGET : Math.floor(inlineBudget / 2);
 }
