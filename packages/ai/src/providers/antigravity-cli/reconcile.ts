@@ -67,7 +67,14 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 		if (message?.role !== "assistant") continue;
 		const payload = message.providerPayload;
 		if (payload?.type !== "antigravityCli" || !payload.checkpoint) continue;
-		if (transcriptDigest(messages.slice(0, index + 1)) !== payload.digest) continue;
+		const prefix = messages.slice(0, index + 1);
+		const matchesExact = transcriptDigest(prefix) === payload.digest;
+		const matchesPruned =
+			!matchesExact &&
+			payload.prunedDigest !== undefined &&
+			prefix.some(isPrunedToolResult) &&
+			prunedTranscriptDigest(prefix) === payload.prunedDigest;
+		if (!matchesExact && !matchesPruned) continue;
 		return {
 			kind: "restore",
 			conversationId: payload.conversationId,
@@ -83,7 +90,17 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 export function transcriptDigest(messages: readonly Message[]): string {
 	const hash = createHash("sha256");
 	for (const message of messages) {
-		hash.update(stableStringifyJson(messageContent(message)));
+		hash.update(stableStringifyJson(messageContent(message, false)));
+		hash.update("\n");
+	}
+	return hash.digest("hex");
+}
+
+/** Fingerprint ordered content while ignoring tool-result bodies so post-checkpoint pruning still restores. */
+export function prunedTranscriptDigest(messages: readonly Message[]): string {
+	const hash = createHash("sha256");
+	for (const message of messages) {
+		hash.update(stableStringifyJson(messageContent(message, true)));
 		hash.update("\n");
 	}
 	return hash.digest("hex");
@@ -102,9 +119,12 @@ export function ledgerEntries(messages: readonly Message[]): LedgerEntry[] {
  * agy already received, so a pruned result still matches the original result of the same call.
  */
 function holds(entry: LedgerEntry, message: Message): boolean {
-	if (message.role === "toolResult" && message.prunedAt !== undefined && message.toolCallId === entry.toolCallId)
-		return true;
+	if (isPrunedToolResult(message) && message.toolCallId === entry.toolCallId) return true;
 	return entry.digest === transcriptDigest([message]);
+}
+
+function isPrunedToolResult(message: Message): message is ToolResultMessage {
+	return message.role === "toolResult" && message.prunedAt !== undefined;
 }
 
 /** Replay earlier turns as labelled text and image blocks, then send trailing input directly. */
@@ -205,7 +225,15 @@ function contentBlocks(content: string | readonly (TextContent | ImageContent)[]
 	);
 }
 
-function messageContent(message: Message): unknown {
+function messageContent(message: Message, omitToolResultContent: boolean): unknown {
+	if (message.role === "toolResult" && omitToolResultContent) {
+		return {
+			role: message.role,
+			toolCallId: message.toolCallId,
+			toolName: message.toolName,
+			isError: message.isError,
+		};
+	}
 	const content =
 		typeof message.content === "string"
 			? [{ type: "text", text: message.content }]

@@ -43,6 +43,7 @@ import {
 	lateToolResultPrompt,
 	ledgerEntries,
 	planTurn,
+	prunedTranscriptDigest,
 	replayPrompt,
 	toolResultImagesPrompt,
 	transcriptDigest,
@@ -287,8 +288,11 @@ export class AgyHost implements ProviderSessionState {
 				let forkId: string | undefined;
 				try {
 					forkId = forkConversation(this.#geminiDir, plan.conversationId, plan.checkpoint, plan.digest);
-				} catch {
-					logger.debug("Antigravity CLI checkpoint unavailable; replaying the supplied transcript");
+				} catch (error) {
+					logger.debug("Antigravity CLI checkpoint unavailable; replaying the supplied transcript", {
+						conversationId: plan.conversationId,
+						error: String(error),
+					});
 				}
 				if (forkId) {
 					this.#ownedConversations.add(forkId);
@@ -300,6 +304,10 @@ export class AgyHost implements ProviderSessionState {
 					await this.#setup(this.#loadConversation(loadId, system, systemKey, cwd));
 				} catch (error) {
 					if (step.controller.signal.aborted) throw error;
+					logger.debug("Antigravity CLI conversation load failed; replaying the supplied transcript", {
+						conversationId: loadId,
+						error: String(error),
+					});
 					// A store can outlive an incompatible native CLI version. Do not reuse a partial load.
 					this.#stopProcess();
 					await this.#startProcess(tools, toolsKey, cwd, step, options.credentialVersion);
@@ -839,19 +847,24 @@ export class AgyHost implements ProviderSessionState {
 		writer.usage(this.#contextTokens, response.usage);
 		const transcript = [...step.messages, writer.output];
 		const digest = transcriptDigest(transcript);
+		const prunedDigest = prunedTranscriptDigest(transcript);
 		const entries = ledgerEntries(transcript);
 		let checkpoint: AntigravityCliCheckpoint | undefined;
 		if (response.stopReason === "end_turn") {
 			try {
 				checkpoint = readConversationCheckpoint(this.#geminiDir, turn.conversationId, digest);
-			} catch {
-				logger.debug("Antigravity CLI has no durable turn checkpoint; live continuation remains available");
+			} catch (error) {
+				logger.debug("Antigravity CLI has no durable turn checkpoint; live continuation remains available", {
+					conversationId: turn.conversationId,
+					error: String(error),
+				});
 			}
 		}
 		writer.finish(response.stopReason === "max_tokens" ? "length" : "stop", {
 			type: "antigravityCli",
 			conversationId: turn.conversationId,
 			digest,
+			prunedDigest,
 			checkpoint,
 		});
 		this.#ledger = { entries };

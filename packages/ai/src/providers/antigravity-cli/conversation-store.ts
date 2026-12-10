@@ -10,6 +10,7 @@ import type { AntigravityCliCheckpoint } from "../../types";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const DIGEST = /^[0-9a-f]{64}$/;
 const FINGERPRINT_PREFIX = "v2:";
+const BUSY_TIMEOUT_MS = 5_000;
 
 /** Store path of a validated ACP conversation UUID; never accepts path components. */
 export function conversationStorePath(geminiDir: string, id: string): string {
@@ -21,7 +22,7 @@ export function conversationStorePath(geminiDir: string, id: string): string {
 export function readConversationCheckpoint(geminiDir: string, id: string, digest: string): AntigravityCliCheckpoint {
 	if (!DIGEST.test(digest)) throw new Error("Invalid Antigravity CLI transcript digest");
 	const store = conversationStorePath(geminiDir, id);
-	const db = new Database(store, { readonly: true, create: false });
+	const db = openConversationStore(store, true);
 	let checkpoint: AntigravityCliCheckpoint;
 	let fingerprint: string;
 	try {
@@ -58,7 +59,7 @@ export function forkConversation(
 	const forkId = crypto.randomUUID();
 	const target = conversationStorePath(geminiDir, forkId);
 	try {
-		const source = new Database(store, { readonly: true, create: false });
+		const source = openConversationStore(store, false);
 		try {
 			assertIdentity(source, sourceId);
 			source.run("VACUUM INTO ?", [target]);
@@ -108,6 +109,22 @@ export async function deleteConversation(geminiDir: string, id: string): Promise
 		fs.rm(path.join(appDir, "brain", id), { recursive: true, force: true }),
 		fs.rm(path.join(appDir, "annotations", `${id}.pbtxt`), { force: true }),
 	]);
+}
+
+/**
+ * Open an existing WAL-mode agy store without `readonly: true`: SQLite cannot attach
+ * a cleanly closed WAL database read-only once its `-shm` index has been removed.
+ */
+function openConversationStore(store: string, queryOnly: boolean): Database {
+	const db = new Database(store, { create: false });
+	try {
+		db.run(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
+		if (queryOnly) db.run("PRAGMA query_only = ON");
+		return db;
+	} catch (error) {
+		db.close();
+		throw error;
+	}
 }
 
 function assertCheckpoint(value: AntigravityCliCheckpoint): void {
