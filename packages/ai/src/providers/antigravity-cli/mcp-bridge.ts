@@ -33,6 +33,7 @@ interface Connection {
 	buffer: string;
 	decoder: TextDecoder;
 	closed: boolean;
+	superseded: boolean;
 	ended: PromiseWithResolvers<void>;
 	requests: Set<string | number>;
 }
@@ -44,7 +45,9 @@ const MAX_FRAME_BYTES = 32 * 1024 * 1024;
 export class McpBridge {
 	readonly port: number;
 	readonly #server: TCPSocketListener<Connection>;
-	readonly #sockets = new Set<Socket<Connection>>();
+	#activeSocket: Socket<Connection> | undefined;
+	#toolsListed = false;
+	readonly #readyWaiters = new Set<(ready: boolean) => void>();
 	#closed = false;
 
 	/** Start listening immediately on an ephemeral IPv4 loopback port. */
@@ -60,14 +63,24 @@ export class McpBridge {
 						buffer: "",
 						decoder: new TextDecoder(),
 						closed: false,
+						superseded: false,
 						ended: Promise.withResolvers<void>(),
 						requests: new Set(),
 					};
-					if (this.#closed || this.#sockets.size > 0) {
+					if (this.#closed) {
 						socket.terminate();
 						return;
 					}
-					this.#sockets.add(socket);
+					// Allow agy's ide-tools MCP client to reconnect without racing the previous socket's close.
+					const previous = this.#activeSocket;
+					if (previous && previous !== socket) {
+						previous.data.superseded = true;
+						previous.data.closed = true;
+						previous.data.ended.resolve();
+						previous.terminate();
+					}
+					this.#activeSocket = socket;
+					this.#toolsListed = false;
 				},
 				data: (socket, chunk) => {
 					if (socket.data.closed) return;
@@ -83,14 +96,28 @@ export class McpBridge {
 					) {
 						const line = socket.data.buffer.slice(0, newline).trim();
 						socket.data.buffer = socket.data.buffer.slice(newline + 1);
-						if (line) handleLine(socket, line, tools, byName, onCall);
+						if (line) {
+							handleLine(socket, line, tools, byName, onCall, () => {
+								if (this.#activeSocket === socket && !socket.data.closed) {
+									this.#toolsListed = true;
+									for (const waiter of this.#readyWaiters) waiter(true);
+								}
+							});
+						}
 					}
+				},
+				end: socket => {
+					socket.terminate();
 				},
 				close: socket => {
 					socket.data.closed = true;
 					socket.data.ended.resolve();
-					const owned = this.#sockets.delete(socket);
-					if (owned && !this.#closed) onDisconnect?.();
+					const active = this.#activeSocket === socket;
+					if (active) {
+						this.#activeSocket = undefined;
+						this.#toolsListed = false;
+					}
+					if (active && !this.#closed && !socket.data.superseded) onDisconnect?.();
 				},
 				error: socket => {
 					socket.terminate();
@@ -100,16 +127,45 @@ export class McpBridge {
 		this.port = this.#server.port;
 	}
 
+	/** True once agy has an active MCP connection that has completed `tools/list`. */
+	get ready(): boolean {
+		return !this.#closed && this.#activeSocket !== undefined && !this.#activeSocket.data.closed && this.#toolsListed;
+	}
+
+	/** Wait up to `timeoutMs` for agy's ide-tools MCP client to connect and complete `tools/list`. */
+	waitUntilReady(timeoutMs: number, signal?: AbortSignal): Promise<boolean> {
+		if (this.ready) return Promise.resolve(true);
+		if (this.#closed || signal?.aborted) return Promise.resolve(false);
+		const { promise, resolve } = Promise.withResolvers<boolean>();
+		let settled = false;
+		const finish = (ready: boolean) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			signal?.removeEventListener("abort", onAbort);
+			this.#readyWaiters.delete(finish);
+			resolve(ready);
+		};
+		const onAbort = () => finish(false);
+		const timer = setTimeout(() => finish(false), Math.max(0, timeoutMs));
+		this.#readyWaiters.add(finish);
+		signal?.addEventListener("abort", onAbort, { once: true });
+		return promise;
+	}
+
 	/** Idempotently stop listening, release waiting replies and terminate all connections. */
 	close(): void {
 		if (this.#closed) return;
 		this.#closed = true;
-		for (const socket of this.#sockets) {
+		this.#toolsListed = false;
+		for (const waiter of this.#readyWaiters) waiter(false);
+		const socket = this.#activeSocket;
+		this.#activeSocket = undefined;
+		if (socket) {
 			socket.data.closed = true;
 			socket.data.ended.resolve();
 			socket.terminate();
 		}
-		this.#sockets.clear();
 		this.#server.stop(true);
 	}
 }
@@ -120,6 +176,7 @@ function handleLine(
 	tools: readonly McpToolDefinition[],
 	byName: ReadonlyMap<string, McpToolDefinition>,
 	onCall: McpCallHandler,
+	onToolsListed?: () => void,
 ): void {
 	let request: unknown;
 	try {
@@ -154,6 +211,7 @@ function handleLine(
 			return;
 		case "tools/list":
 			reply({ result: { tools } });
+			onToolsListed?.();
 			return;
 		case "tools/call": {
 			const name = typeof params.name === "string" ? params.name : undefined;

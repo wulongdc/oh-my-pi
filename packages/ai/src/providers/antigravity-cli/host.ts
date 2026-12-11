@@ -54,6 +54,7 @@ import toolResultImageReferenceTemplate from "./tool-result-image-reference.md" 
 const AGENT_NAME = "bridge";
 const STARTUP_TIMEOUT_MS = 60_000;
 const ANNOUNCEMENT_TIMEOUT_MS = 2_000;
+const MCP_READY_TIMEOUT_MS = 5_000;
 // Leave enough time to force-stop a process that never acknowledges cancellation.
 const HOLD_LIMIT_MS = 165_000;
 const CANCEL_TIMEOUT_MS = 5_000;
@@ -96,6 +97,10 @@ export interface AgyTransport {
 	connection: AgyConnection;
 	exited: Promise<number>;
 	close(): void;
+	/** True when the ide-tools MCP bridge has an active connection that completed tools/list. */
+	mcpReady?: () => boolean;
+	/** Waits up to timeoutMs for the ide-tools MCP bridge to complete tools/list. */
+	waitForMcpReady?: (timeoutMs: number, signal?: AbortSignal) => Promise<boolean>;
 }
 
 /** Arguments for the production transport or an isolated test transport. */
@@ -123,6 +128,7 @@ export interface AgyHostOptions {
 	cancelTimeoutMs?: number;
 	announcementTimeoutMs?: number;
 	startupTimeoutMs?: number;
+	mcpReadyTimeoutMs?: number;
 	schedule?: AgyScheduler;
 }
 
@@ -203,6 +209,7 @@ export class AgyHost implements ProviderSessionState {
 			holdLimitMs: options.holdLimitMs ?? HOLD_LIMIT_MS,
 			cancelTimeoutMs: options.cancelTimeoutMs ?? CANCEL_TIMEOUT_MS,
 			announcementTimeoutMs: options.announcementTimeoutMs ?? ANNOUNCEMENT_TIMEOUT_MS,
+			mcpReadyTimeoutMs: options.mcpReadyTimeoutMs ?? MCP_READY_TIMEOUT_MS,
 			startupTimeoutMs: options.startupTimeoutMs ?? STARTUP_TIMEOUT_MS,
 			schedule: options.schedule ?? scheduleTimer,
 		};
@@ -253,7 +260,11 @@ export class AgyHost implements ProviderSessionState {
 			const system = (context.systemPrompt ?? []).join("\n\n");
 			const systemKey = system;
 			const agy = this.#process;
-			const processMoves = !agy || agy.toolsKey !== toolsKey || agy.cwd !== cwd;
+			const mcpUnhealthy = agy !== undefined && tools.length > 0 && agy.mcpReady !== undefined && !agy.mcpReady();
+			if (mcpUnhealthy) {
+				logger.debug("Antigravity CLI ide-tools MCP bridge is not ready; restarting process");
+			}
+			const processMoves = !agy || agy.toolsKey !== toolsKey || agy.cwd !== cwd || mcpUnhealthy;
 			const credentialChanged = agy?.credentialVersion !== options.credentialVersion;
 			let plan = planTurn(context.messages, this.#ledger);
 			const parkedTurnMoves =
@@ -299,36 +310,54 @@ export class AgyHost implements ProviderSessionState {
 					loadId = forkId;
 				} else plan = { kind: "fresh", replay: [...context.messages] };
 			}
-			if (loadId) {
-				try {
-					await this.#setup(this.#loadConversation(loadId, system, systemKey, cwd));
-				} catch (error) {
-					if (step.controller.signal.aborted) throw error;
-					logger.debug("Antigravity CLI conversation load failed; replaying the supplied transcript", {
-						conversationId: loadId,
-						error: String(error),
-					});
-					// A store can outlive an incompatible native CLI version. Do not reuse a partial load.
-					this.#stopProcess();
-					await this.#startProcess(tools, toolsKey, cwd, step, options.credentialVersion);
-					plan = { kind: "fresh", replay: [...context.messages] };
+			for (let mcpAttempt = 0; ; mcpAttempt++) {
+				if (loadId) {
+					try {
+						await this.#setup(this.#loadConversation(loadId, system, systemKey, cwd));
+					} catch (error) {
+						if (step.controller.signal.aborted) throw error;
+						logger.debug("Antigravity CLI conversation load failed; replaying the supplied transcript", {
+							conversationId: loadId,
+							error: String(error),
+						});
+						// A store can outlive an incompatible native CLI version. Do not reuse a partial load.
+						this.#stopProcess();
+						await this.#startProcess(tools, toolsKey, cwd, step, options.credentialVersion);
+						loadId = undefined;
+						plan = { kind: "fresh", replay: [...context.messages] };
+					}
 				}
-			}
-			if (plan.kind === "fresh") {
-				await this.#setup(this.#unloadConversation());
-				const created = await this.#setup(
-					this.#requireProcess().connection.newSession({ cwd, mcpServers: [], _meta: systemMeta(system) }),
+				if (plan.kind === "fresh") {
+					await this.#setup(this.#unloadConversation());
+					const created = await this.#setup(
+						this.#requireProcess().connection.newSession({ cwd, mcpServers: [], _meta: systemMeta(system) }),
+					);
+					conversationStorePath(this.#geminiDir, created.sessionId);
+					this.#ownedConversations.add(created.sessionId);
+					this.#conversation = {
+						id: created.sessionId,
+						systemKey,
+						loaded: true,
+						agyModels: modelValues(created.configOptions),
+						defaultEffort: thoughtLevel(created.configOptions),
+					};
+					this.#contextTokens = 0;
+				}
+				const currentProcess = this.#requireProcess();
+				if (tools.length === 0 || !currentProcess.waitForMcpReady) break;
+				const ready = await this.#setup(
+					currentProcess.waitForMcpReady(this.#options.mcpReadyTimeoutMs, step.controller.signal),
 				);
-				conversationStorePath(this.#geminiDir, created.sessionId);
-				this.#ownedConversations.add(created.sessionId);
-				this.#conversation = {
-					id: created.sessionId,
-					systemKey,
-					loaded: true,
-					agyModels: modelValues(created.configOptions),
-					defaultEffort: thoughtLevel(created.configOptions),
-				};
-				this.#contextTokens = 0;
+				if (ready) break;
+				if (mcpAttempt > 0) {
+					throw new Error("Antigravity CLI ide-tools MCP bridge did not become ready");
+				}
+				logger.warn("Antigravity CLI ide-tools MCP bridge did not become ready; restarting process once");
+				this.#stopProcess();
+				await this.#startProcess(tools, toolsKey, cwd, step, options.credentialVersion);
+				if (plan.kind === "resume" && this.#conversation && !loadId) {
+					loadId = this.#conversation.id;
+				}
 			}
 			await this.#setup(this.#configure(model, options.reasoning));
 			step.controller.signal.throwIfAborted();
@@ -463,6 +492,8 @@ export class AgyHost implements ProviderSessionState {
 			connection: transport.connection,
 			exited: transport.exited,
 			close: () => transport.close(),
+			mcpReady: transport.mcpReady,
+			waitForMcpReady: transport.waitForMcpReady,
 			token,
 			toolsKey,
 			credentialVersion,
@@ -938,7 +969,13 @@ async function startTransport(options: AgyTransportOptions): Promise<AgyTranspor
 				}),
 				ndJsonStream(input, child.stdout),
 			);
-			return { connection, exited: child.exited, close };
+			return {
+				connection,
+				exited: child.exited,
+				close,
+				mcpReady: () => bridge.ready,
+				waitForMcpReady: (timeoutMs, signal) => bridge.waitUntilReady(timeoutMs, signal),
+			};
 		} catch (error) {
 			close();
 			throw error;
